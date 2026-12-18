@@ -1,0 +1,25 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pandas numpy lightgbm scikit-learn joblib mmh3 redis fakeredis lupa sqlglot requests pytest kafka-python-ng prometheus-client
+      - run: pytest -q tests
+      - name: offline pipeline smoke test
+        run: |
+          python -m simulator.generate_traffic --out data/raw/sim_train.csv --hours 1 --seed 1
+          python -m simulator.generate_traffic --out data/raw/sim_test.csv --hours 1 --seed 7
+          python -m ml.train_click_model
+          python -m ml.train_iforest
+          python -m ml.evaluate_offline
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.23"}
+      - run: cd ingest && go mod tidy && go vet ./... && go test ./...

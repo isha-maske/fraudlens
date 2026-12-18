@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+models/*
+!models/.gitkeep
+/tmp/
+.venv/
+ingest/ingest
+spark-warehouse/
+metastore_db/
+dump.rdb
