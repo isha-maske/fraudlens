@@ -21,6 +21,21 @@ log = logging.getLogger("graph_job")
 LOOKBACK = "30 minutes"
 
 
+RETENTION = """
+    DELETE FROM edges    WHERE window_start < now() - interval '3 hours';
+    DELETE FROM ip_risk  WHERE window_start < now() - interval '3 hours';
+    DELETE FROM clusters WHERE run_at       < now() - interval '3 hours';
+    DELETE FROM alerts   WHERE created_at   < now() - interval '1 day';
+"""
+
+
+def cleanup(pg):
+    """Keep the database small when the system runs 24/7 (cluster members cascade)."""
+    with pg.cursor() as cur:
+        cur.execute(RETENTION)
+    pg.commit()
+
+
 def run_once(pg):
     with pg.cursor() as cur:
         cur.execute(f"""
@@ -69,6 +84,7 @@ def main():
     while True:
         try:
             run_once(pg)
+            cleanup(pg)
         except Exception:
             log.exception("graph run failed")
             pg.rollback()

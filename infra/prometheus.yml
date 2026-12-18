@@ -7,4 +7,5 @@ scrape_configs:
       - targets: ["ingest:8080"]
   - job_name: scorer
     static_configs:
-      - targets: ["host.docker.internal:8001"]
+      - targets: ["scorer:8001"]               # scorer in a container (server)
+      - targets: ["host.docker.internal:8001"] # scorer in your venv (laptop)

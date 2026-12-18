@@ -1,14 +1,36 @@
-# FraudLens infrastructure.
-#   docker compose -f infra/docker-compose.yml up -d                 # Kafka, Redis, Postgres, Prometheus, Grafana, ingest
-#   docker compose -f infra/docker-compose.yml --profile llm up -d   # + Ollama (local LLM)
-#   docker compose -f infra/docker-compose.yml --profile spark up -d --build spark   # Spark job
-# The scorer, graph job and agent run on your machine - see README.
+# FraudLens - one file for the laptop and for a cloud server.
+#
+# Laptop (Python services run in your venv):
+#   docker compose -f infra/docker-compose.yml up -d                      # infra + ingest + Kafka topics
+#   docker compose -f infra/docker-compose.yml --profile spark up -d spark  # Spark job
+#
+# Server / everything in containers (see docs/DEPLOY.md):
+#   docker compose -f infra/docker-compose.yml --profile app --profile spark up -d --build
+#
+# Security: only Grafana (3000) is reachable from outside the machine. Kafka, Redis,
+# Postgres, Prometheus and the ingest API listen on 127.0.0.1 only.
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: fraudlens-app
+  restart: unless-stopped
+  environment: &app-env
+    KAFKA_BOOTSTRAP: kafka:19092
+    REDIS_URL: redis://redis:6379/0
+    PG_DSN: postgresql://fraud:fraud@postgres:5432/fraudlens
+    PG_READONLY_DSN: postgresql://fraud_reader:reader@postgres:5432/fraudlens
+  volumes:
+    - ../data:/app/data
+    - ../models:/app/models
 
 services:
   kafka:
     image: apache/kafka:3.8.0
     container_name: fl-kafka
-    ports: ["9092:9092"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:9092:9092"]
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller          # KRaft mode: no ZooKeeper
@@ -24,20 +46,37 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 6                          # parallelism: up to 6 scorer instances
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 6                     # keep the disk small on a 24/7 server
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
       interval: 10s
       retries: 10
 
+  kafka-init:
+    # Creates the topics once Kafka is healthy (Spark cannot read a topic that does not exist yet).
+    image: apache/kafka:3.8.0
+    container_name: fl-kafka-init
+    depends_on:
+      kafka: {condition: service_healthy}
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        for t in clicks scored-clicks; do
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists
+        --topic $$t --partitions 6 --replication-factor 1; done
+
   redis:
     image: redis:7-alpine
     container_name: fl-redis
-    ports: ["6379:6379"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:6379:6379"]
 
   postgres:
     image: postgres:16-alpine
     container_name: fl-postgres
-    ports: ["5433:5432"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:5433:5432"]   # host port 5433 (5432 is often taken by a local PostgreSQL)
     environment:
       POSTGRES_USER: fraud
       POSTGRES_PASSWORD: fraud
@@ -49,7 +88,8 @@ services:
   ingest:
     build: ../ingest
     container_name: fl-ingest
-    ports: ["8082:8080"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:8082:8080"]   # host port 8082 (8080 is often taken)
     environment:
       KAFKA_BROKERS: kafka:19092
       REDIS_ADDR: redis:6379
@@ -59,11 +99,11 @@ services:
 
   spark:
     # Spark Structured Streaming job, run in a container so you need no local Java/Spark.
-    #   docker compose -f infra/docker-compose.yml --profile spark up -d --build spark
     #   docker logs -f fl-spark
     build: ../streaming
     container_name: fl-spark
     profiles: ["spark"]
+    restart: unless-stopped
     environment:
       KAFKA_BOOTSTRAP: kafka:19092
       REDIS_URL: redis://redis:6379/0
@@ -74,31 +114,81 @@ services:
       - ..:/app
       - ivy:/root/.ivy2            # caches the Kafka connector jars between restarts
     depends_on:
-      kafka: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
       postgres: {condition: service_started}
       redis: {condition: service_started}
     command:
       - bash
       - -c
       - >
+        until [ -f data/raw/sim_train.csv ]; do echo "waiting for data/raw/sim_train.csv"; sleep 5; done;
         python3 -m ml.train_iforest --data data/raw/sim_train.csv --out iforest_spark.joblib &&
         /opt/spark/bin/spark-submit --conf spark.jars.ivy=/root/.ivy2
         --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 streaming/spark_stream.py
 
+  # ---------------- profile "app": the Python services in containers (for a server) ----------------
+  model-init:
+    <<: *app
+    container_name: fl-model-init
+    profiles: ["app"]
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - >
+        if [ -f models/click_model.txt ] && [ -f data/raw/sim_train.csv ]; then echo "models already trained";
+        else mkdir -p data/raw models &&
+        python -m simulator.generate_traffic --out data/raw/sim_train.csv --hours 3 --seed 1 &&
+        python -m ml.train_click_model --data data/raw/sim_train.csv &&
+        python -m ml.train_iforest --data data/raw/sim_train.csv; fi
+
+  scorer:
+    <<: *app
+    container_name: fl-scorer
+    profiles: ["app"]
+    command: ["python", "-m", "services.scorer"]
+    depends_on:
+      model-init: {condition: service_completed_successfully}
+      kafka-init: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+
+  graph:
+    <<: *app
+    container_name: fl-graph
+    profiles: ["app"]
+    command: ["python", "-m", "graph_job.graph_job"]
+    depends_on:
+      postgres: {condition: service_started}
+
+  simulator:
+    <<: *app
+    container_name: fl-simulator
+    profiles: ["app"]
+    command: ["python", "-m", "simulator.generate_traffic", "--stream", "http://ingest:8080/events",
+              "--hours", "1", "--loop"]
+    depends_on:
+      ingest: {condition: service_started}
+      scorer: {condition: service_started}
+
   prometheus:
     image: prom/prometheus:v2.54.1
     container_name: fl-prometheus
-    ports: ["9090:9090"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:9090:9090"]
     volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-    extra_hosts: ["host.docker.internal:host-gateway"]   # reach the scorer running on your machine
+    extra_hosts: ["host.docker.internal:host-gateway"]   # reach a scorer running on your laptop
 
   grafana:
     image: grafana/grafana:11.2.0
     container_name: fl-grafana
-    ports: ["3000:3000"]
+    restart: unless-stopped
+    ports: ["3000:3000"]             # the only public port
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}   # set in infra/.env on a server
       GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer                            # visitors can look, not edit
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/fraudlens.json
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -108,7 +198,7 @@ services:
     image: ollama/ollama:latest
     container_name: fl-ollama
     profiles: ["llm"]
-    ports: ["11434:11434"]
+    ports: ["127.0.0.1:11434:11434"]
     volumes: ["ollama:/root/.ollama"]
 
 volumes:

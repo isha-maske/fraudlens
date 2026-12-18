@@ -13,3 +13,5 @@ ingest/ingest
 spark-warehouse/
 metastore_db/
 dump.rdb
+infra/.env
+.env

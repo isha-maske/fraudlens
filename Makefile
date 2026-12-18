@@ -47,7 +47,7 @@ graph:              ## graph job (terminal 3)
 	$(PY) -m graph_job.graph_job
 
 simulate:           ## live traffic (terminal 4)
-	$(PY) -m simulator.generate_traffic --stream http://localhost:8080/events --hours 1
+	$(PY) -m simulator.generate_traffic --stream http://localhost:8082/events --hours 1
 
 investigate:        ## LLM report on the newest flagged cluster
 	$(PY) -m agent.investigator --latest-flagged

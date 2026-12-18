@@ -1,0 +1,11 @@
+.git
+.venv
+data
+models
+ingest
+infra
+tests
+docs
+**/__pycache__
+*.pkl
+*.csv

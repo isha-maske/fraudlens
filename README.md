@@ -17,6 +17,8 @@ Simulator ──HTTP──► Go ingest ──Kafka──► Python scorer ─�
                                                                                             LLM agent + verifier
 ```
 
+**Deploy it for free:** [docs/DEPLOY.md](docs/DEPLOY.md) (one command on an Oracle Cloud Always Free VM).
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for every component in detail and [docs/INTERVIEW_PREP.md](docs/INTERVIEW_PREP.md) for likely interview questions.
 
 ---
@@ -61,7 +63,7 @@ docker compose -f infra/docker-compose.yml --profile spark up -d --build spark  
 # then, each in its own terminal with the venv active:
 python -m services.scorer                                                    # 1. real-time scorer
 python -m graph_job.graph_job                                                # 2. graph job
-python -m simulator.generate_traffic --stream http://localhost:8080/events --hours 1   # 3. live traffic
+python -m simulator.generate_traffic --stream http://localhost:8082/events --hours 1   # 3. live traffic
 ```
 
 ---

@@ -153,6 +153,13 @@ def stream(df, url, speed=1.0, batch=200):
     import requests
 
     sess = requests.Session()
+    for _ in range(60):                      # wait for the ingest service to come up
+        try:
+            sess.get(url.rsplit("/", 1)[0] + "/healthz", timeout=2)
+            break
+        except requests.RequestException:
+            print("waiting for ingest service...")
+            time.sleep(5)
     ts = pd.to_datetime(df["click_time"], utc=True)
     offset = (ts - ts.iloc[0]).dt.total_seconds().to_numpy()
     base = datetime.now(timezone.utc).replace(microsecond=0)
@@ -193,6 +200,8 @@ def main():
     ap.add_argument("--farms", type=int, default=4)
     ap.add_argument("--stealth", type=int, default=60)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--loop", action="store_true",
+                    help="with --stream: keep going forever, generating a fresh hour of traffic each round")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="replay speed for --stream (1 = real time; >1 compresses wall-clock waits only)")
     a = ap.parse_args()
@@ -202,7 +211,14 @@ def main():
         df.to_csv(a.out, index=False)
         print(f"wrote {len(df):,} rows to {a.out}")
     if a.stream:
-        stream(df, a.stream, a.speed)
+        rnd = 0
+        while True:
+            stream(df, a.stream, a.speed)
+            if not a.loop:
+                break
+            rnd += 1
+            print(f"loop: starting round {rnd + 1}")
+            df = simulate(a.hours, a.users, a.bots, a.rotators, a.farms, a.stealth, a.seed + rnd)
 
 
 if __name__ == "__main__":
